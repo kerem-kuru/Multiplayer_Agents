@@ -26,12 +26,28 @@ let ayse: QueueUser;
 let ali: QueueUser;
 
 /**
- * Sahte runner'ların bekleyen zamanlayıcıları. Test bitince temizlenir:
- * yoksa pool kapandıktan sonra ateşlenen bir `finishRunning` "Cannot use a
- * pool after calling end" hatası veriyor ve bu, YEŞİL bir koşumda kırmızı
- * gürültü yapıyor.
+ * Sahte runner'ların bekleyen zamanlayıcıları ve kapanış düzeni.
+ *
+ * Pool kapandıktan sonra çalışan bir `finishRunning` "Cannot use a pool after
+ * calling end" hatası veriyor ve bu, YEŞİL bir koşumda kırmızı gürültü yapıyor.
+ *
+ * Zamanlayıcıları silmek tek başına yetmiyordu: afterAll zamanlayıcıları
+ * sildikten sonra DELETE'i beklerken, o anda süren bir `finishRunning` kuyruğu
+ * ilerletip (`tick` → `deliverQueued`) YENİ bir zamanlayıcı kuruyordu; o da
+ * pool kapandıktan sonra ateşleniyordu. Yalnız tam paketin yükü altında
+ * görülüyordu (1 Aralık; dosya tek başına 5/5 temizdi).
+ *
+ * Kapanış sırası (afterAll):
+ *   1. `closing = true` — yeni turn başlamaz, yeni zamanlayıcı kurulmaz;
+ *   2. bekleyen zamanlayıcılar silinir;
+ *   3. süren `finishRunning`'ler beklenir (her biri kendi `tick`'ini bekler);
+ *   4. her kuyruğun zinciri `drain()` ile beklenir;
+ *   5. pool ancak bundan sonra kapanır.
  */
+let closing = false;
 const pendingTimers: NodeJS.Timeout[] = [];
+const inflightFinishes = new Set<Promise<void>>();
+const runners: FakeRunner[] = [];
 
 /**
  * Sahte runner. Turn'ü `turnMs` sonra bitirir ve o an kuyruğa "bitti" der —
@@ -48,13 +64,17 @@ class FakeRunner implements QueueDeliverer {
   interrupts: string[] = [];
   failNext = false;
 
-  constructor(private readonly turnMs = 15) {}
+  constructor(private readonly turnMs = 15) {
+    runners.push(this);
+  }
 
   async deliverQueued(
     roomId: string,
     agentName: string,
     msg: { messageId: string; text: string; user: QueueUser },
   ): Promise<void> {
+    // Kapanışta yeni turn yok: satır `running` kalır, afterAll siler.
+    if (closing) return;
     if (this.failNext) {
       this.failNext = false;
       throw new Error("agent ayağa kalkamadı (test)");
@@ -67,7 +87,11 @@ class FakeRunner implements QueueDeliverer {
     pendingTimers.push(
       setTimeout(() => {
         this.running -= 1;
-        void this.queue?.finishRunning(roomId, agentName, msg.messageId);
+        const done = this.queue?.finishRunning(roomId, agentName, msg.messageId);
+        if (!done) return;
+        // afterAll bunu bekler. Gerçek bir hata eskisi gibi görünür kalır.
+        inflightFinishes.add(done);
+        void done.finally(() => inflightFinishes.delete(done));
       }, this.turnMs),
     );
   }
@@ -147,8 +171,11 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  closing = true;
   for (const t of pendingTimers) clearTimeout(t);
   if (!alive) return;
+  await Promise.allSettled([...inflightFinishes]);
+  await Promise.all(runners.map((r) => r.queue?.drain()));
   // Kuyruk satırları silinebilir (event log DEĞİL, güncel durum).
   await getPool().query(`DELETE FROM agent_queue WHERE room_id = $1`, [roomId]);
   await closePool();
